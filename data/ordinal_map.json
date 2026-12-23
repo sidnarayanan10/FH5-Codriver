@@ -1,0 +1,3 @@
+{
+  "_help": "Add unknown cars here. Example entry: \"1234\": {\"name\": \"2018 Ford Mustang RTR\"}. Use the ordinal number the co-driver prints. If the name matches cars-with-ids.csv its specs are used; you can also set drivetrain, weight_lbs, weight_dist_front, g60, g120, engine_placement, etc."
+}
