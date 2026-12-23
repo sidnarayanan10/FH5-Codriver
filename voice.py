@@ -3,19 +3,96 @@
 codriver.py always prints each callout itself. If speech is switched off or
 broken, you therefore still see the text.
 
+Backends are tried in order:
+  1. PiperBackend   - fast, natural offline neural voice (put a .onnx model in data/voices/)
+  2. Pyttsx3Backend - built-in Windows SAPI / macOS voices
+  3. MacSayBackend  - macOS 'say' command fallback
+
 To use a different text-to-speech engine, write a class with a speak(text)
 method that waits until the speech has finished, then pass it in:
     Speaker(backends=[MyEngine])
 """
 
+import io
+import os
 import queue
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import wave
+from pathlib import Path
 
-SPEECH_RATE = 190  # words per minute
-STUCK_AFTER_S = 15.0  # a callout lasts about 4 s, so this means it has hung
+SPEECH_RATE = 230  # words per minute for pyttsx3 / macOS say
+PIPER_LENGTH_SCALE = 0.68  # < 1.0 = faster, energetic co-driver cadence
+STUCK_AFTER_S = 15.0  # a callout lasts about 1-2 s, so this means it has hung
+VOICES_DIR = Path(__file__).resolve().parent / "data" / "voices"
+
+
+class PiperBackend:
+    """Fast offline neural TTS via piper-tts. Loads the .onnx model once into RAM."""
+
+    name = "piper"
+
+    def __init__(self, model_path=None):
+        from piper.voice import PiperVoice
+
+        path = Path(model_path) if model_path else self._find_model()
+        if path is None or not path.exists():
+            raise FileNotFoundError(f"no .onnx voice model found in {VOICES_DIR}")
+        self._voice = PiperVoice.load(str(path))
+        self._syn_config = self._make_config()
+
+    @staticmethod
+    def _find_model():
+        if not VOICES_DIR.is_dir():
+            return None
+        models = sorted(VOICES_DIR.glob("*.onnx"))
+        return models[0] if models else None
+
+    @staticmethod
+    def _make_config():
+        """Build SynthesisConfig for piper-tts >= 1.3, or None for older versions."""
+        for module_name in ("piper", "piper.config", "piper_tts", "piper_tts.config"):
+            try:
+                mod = __import__(module_name, fromlist=["SynthesisConfig"])
+                return mod.SynthesisConfig(length_scale=PIPER_LENGTH_SCALE)
+            except Exception:
+                continue
+        return None
+
+    def _synthesize_wav_bytes(self, text):
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wav_file:
+            if hasattr(self._voice, "synthesize_wav"):
+                # piper-tts >= 1.3
+                if self._syn_config is not None:
+                    self._voice.synthesize_wav(text, wav_file, syn_config=self._syn_config)
+                else:
+                    self._voice.synthesize_wav(text, wav_file)
+            else:
+                # piper-tts <= 1.2
+                self._voice.synthesize(text, wav_file, length_scale=PIPER_LENGTH_SCALE)
+        return buf.getvalue()
+
+    def speak(self, text):
+        wav_bytes = self._synthesize_wav_bytes(text)
+        if sys.platform == "win32":
+            import winsound
+
+            # SND_MEMORY plays directly from RAM and waits until finished.
+            winsound.PlaySound(wav_bytes, winsound.SND_MEMORY)
+        elif sys.platform == "darwin":
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                tmp.write(wav_bytes)
+                tmp_path = tmp.name
+            try:
+                subprocess.run(["afplay", tmp_path], check=True, timeout=STUCK_AFTER_S)
+            finally:
+                os.unlink(tmp_path)
+        else:
+            raise RuntimeError("PiperBackend playback is configured for Windows and macOS")
 
 
 class Pyttsx3Backend:
@@ -63,7 +140,7 @@ class MacSayBackend:
 
 
 class Speaker:
-    def __init__(self, enabled=True, backends=(Pyttsx3Backend, MacSayBackend)):
+    def __init__(self, enabled=True, backends=(PiperBackend, Pyttsx3Backend, MacSayBackend)):
         self.enabled = enabled
         self._backends = list(backends)  # tried in order
         self._queue = queue.Queue()
